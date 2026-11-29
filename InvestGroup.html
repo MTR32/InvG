@@ -1901,6 +1901,36 @@ function caPost(memberId, amount, note, date){
 }
 
 // ════════════════════════════════════════
+// PENDING-INTEREST SWEEP (Nov 2026)
+// ════════════════════════════════════════
+// Interest a loan has realized (repaid above its principal) but that was never distributed to members.
+function interestPendingFor(l){
+  const realized=Math.min(Math.max(0,l.repaid-l.amount),l.amount*l.rate/100);
+  return +(realized-(l.interestDistributed||0)).toFixed(2);
+}
+// Auto-repayments raise a loan's repaid total without going through Record Repayment, so they can push
+// a loan past its principal with no interest distribution (e.g. a loan cleared entirely by auto-repayment).
+// This sweep distributes that interest. It runs ONCE after a posting has finished — never from inside
+// applyAutoRepayment, because recursing there created duplicate entries in 2026 — and repeats until
+// nothing is pending, since distributing interest can itself trigger further auto-repayments.
+function sweepPendingInterest(date){
+  const d=date||today();let total=0;
+  for(let pass=0;pass<20;pass++){
+    const todo=DB.loans.filter(l=>!l.writtenOff&&interestPendingFor(l)>0.01);
+    if(!todo.length)break;
+    todo.forEach(l=>{
+      const p=interestPendingFor(l);
+      if(p<=0.01)return; // an earlier distribution in this pass may already have covered it
+      const n0=DB.transactions.length;
+      distributeLoanInterest(l,d);
+      DB.transactions.slice(n0).forEach(t=>{if(!t.notes)t.notes='Interest realized through auto-repayment';});
+      total+=p;
+    });
+  }
+  return +total.toFixed(2);
+}
+
+// ════════════════════════════════════════
 // BOOKS CHECK & ONE-TIME REPAIR (Nov 2026)
 // ════════════════════════════════════════
 // Names appear in older records in short forms; map them to the member's full name.
@@ -1933,7 +1963,8 @@ function booksCheck(){
     {ok:drift<0.02,label:'Member balances match the ledger',detail:drift<0.02?'':'largest difference '+fmtF(drift)},
     {ok:Math.abs(repaidSum-txnRepaid)<0.02,label:'Loan repaid totals match repayment records',detail:Math.abs(repaidSum-txnRepaid)<0.02?'':'loans show '+fmtF(repaidSum)+', records show '+fmtF(txnRepaid)},
     {ok:Math.abs(credited-distributed)<0.05,label:'Interest marked distributed = interest credited',detail:Math.abs(credited-distributed)<0.05?'':'marked '+fmtF(distributed)+', credited '+fmtF(credited)},
-    {ok:Math.abs(gap-(due-credited))<0.05,label:'Total assets − capital pool = interest still owed',detail:'assets − pool = '+fmtF(gap)+'; interest still owed = '+fmtF(due-credited)}
+    {ok:Math.abs(gap-(due-credited))<0.05,label:'Total assets − capital pool = interest still owed',detail:'assets − pool = '+fmtF(gap)+'; interest still owed = '+fmtF(due-credited)},
+    {ok:intPending()<0.01,label:'No realized interest waiting to be distributed',detail:intPending()<0.01?'':fmtF(intPending())+' realized by repayments but not yet distributed'}
   ];
   return{pool,assets,gap,due,credited,distributed,checks,allOk:checks.every(c=>c.ok)};
 }
@@ -2198,6 +2229,7 @@ function distributeInvProfits(inv){
       desc:`Profit distribution — ${inv.name}`,amount:s.profit,memberId,
       notes:`${(s.weightedShare*100).toFixed(2)}% share${bonusPool>0?` · after ${ADMIN_BONUS_PCT}% mgmt bonus`:''}`});
   });
+  sweepPendingInterest(closeDate); // profit diverted to overdue loans may have realized loan interest
 }
 
 function previewInvestment(){
@@ -2515,6 +2547,7 @@ function fixLoanRates(){
     changed++;
   });
   if(changed>0){
+    sweepPendingInterest(today());
     rebuildCapitalAccounts();
     save();
     alert(`✓ Updated ${changed} loan(s) to ${newRate}% interest rate. Capital accounts have been recalculated.`);
@@ -2698,6 +2731,7 @@ function saveRepay(){
   l.repaid+=amt;
   distributeLoanInterest(l, date);
   DB.transactions.push({id:uid(),date,type:'loan_repayment',desc:'Repayment — '+l.borrower,amount:amt,loanId:l.id,memberId:'',notes:document.getElementById('rp-notes').value});
+  sweepPendingInterest(date); // shares diverted to other members' loans may have realized more interest
   closeModal('modal-repay');save();
 }
 
@@ -2741,6 +2775,7 @@ function saveTx(){
       if(safeConfirm(`Auto-link this as repayment from ${l.borrower}?`)){
         l.repaid+=amt;
         distributeLoanInterest(l, date);
+        sweepPendingInterest(date);
       }
     } else if(matches.length>1){
       alert(`This looks like a repayment, but it matches ${matches.length} outstanding loans (${matches.map(l=>l.borrower).join(', ')}) — too ambiguous to auto-apply safely.\n\nThis transaction will still be logged, but please use "Record Repayment" on the specific loan from the Loans page so it's applied to the right one.`);
@@ -2753,6 +2788,7 @@ function saveTx(){
     else if(type==='withdrawal') caPost(memId, -amt, desc, date);
     else if(type==='profit') postEarningsWithAutoRepay(memId, amt, desc, date);
   }
+  if(memId&&type==='profit')sweepPendingInterest(date);
   closeModal('modal-tx');['tx-desc','tx-amt','tx-notes'].forEach(id=>document.getElementById(id).value='');
   document.getElementById('smart-hint').classList.remove('show');
   save();
